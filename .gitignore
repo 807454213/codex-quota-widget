@@ -1,0 +1,29 @@
+# Local builds and screen captures
+bin/
+obj/
+.vs/
+*.exe
+*.dll
+*.pdb
+*.zip
+*.png
+!docs/*.png
+*.log
+*.txt
+*.tmp
+*.user
+
+# Local test data, diagnostics, sign-in and personal preferences
+*.json
+*.jsonl
+.env*
+*.pem
+*.key
+ui-consume-check-*/
+.codex/
+
+# Local-only developer utilities
+/InteractionHost.cs
+/RadarHoverCapture.cs
+/ResetCardsUiCheck.cs
+/SaveVerifiedMembership.cs
