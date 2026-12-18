@@ -374,7 +374,7 @@ namespace CodexQuotaWidget
             if (value == null || !value.IsVerified || !value.VerifiedEndDate.HasValue)
             {
                 membership.Text = "会员到期 · 待核对";
-                membership.ToolTip = "在 ⋯ 菜单选择“核对会员到期日…”可更新日期。";
+                membership.ToolTip = "在 ⋯ 菜单中选择“从账单页更新会员日期…”或手动填写。";
                 if (value != null && value.ActiveUntil.HasValue)
                 {
                     membership.ToolTip += "\n旧登录记录中的日期：" + value.ActiveUntil.Value.ToOffset(TimeSpan.FromHours(8)).ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture)
@@ -382,11 +382,12 @@ namespace CodexQuotaWidget
                 }
                 return;
             }
-            membership.Text = "会员至 " + value.VerifiedEndDate.Value.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
-            membership.ToolTip = "按账单页手动核对，会员可使用至 " + value.VerifiedEndDate.Value.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)
-                + "。\n页面仅提供日期，未提供具体到期时刻。"
+            string date = value.VerifiedEndDate.Value.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+            membership.Text = (value.IsRenewal ? "会员续订 " : "会员至 ") + date;
+            membership.ToolTip = (value.FromBillingPage ? "已从 ChatGPT 账单页读取" : "按账单页手动填写")
+                + (value.IsRenewal ? "，下次续订日期为 " : "，会员可使用至 ") + date + "。"
                 + (value.VerifiedAt.HasValue ? "\n核对时间：" + value.VerifiedAt.Value.ToOffset(TimeSpan.FromHours(8)).ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture) + "（北京时间）" : "")
-                + "\n若续费、升级或更换账号，请重新核对订阅页。";
+                + "\n仅在你主动核对时更新。";
         }
 
         private UIElement BuildWindowRow(string defaultLabel)
@@ -806,7 +807,9 @@ namespace CodexQuotaWidget
                 if (SaveChange(ref settings.CardExpiryAlertsEnabled, expiry.IsChecked) && expiry.IsChecked) CheckQuotaAlerts(snapshot);
             };
             menu.Items.Add(expiry);
-            MenuItem member = new MenuItem { Header = "核对会员到期日…" };
+            MenuItem fetchDate = new MenuItem { Header = "从账单页更新会员日期…", IsEnabled = !usingResetCard };
+            fetchDate.Click += delegate { CheckMembershipOnDemand(); }; menu.Items.Add(fetchDate);
+            MenuItem member = new MenuItem { Header = "手动填写会员到期日…" };
             member.Click += delegate { ShowMembershipSettings(); }; menu.Items.Add(member);
             menu.Items.Add(new Separator());
             MenuItem radarToggle = new MenuItem { Header = "Tibo 重置消息", IsCheckable = true, IsChecked = settings.RadarEnabled };

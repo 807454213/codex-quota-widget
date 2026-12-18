@@ -140,7 +140,8 @@ internal static class WidgetIntegrationTests
         var menu = window.CreateSettingsMenu();
         var items = menu.Items.OfType<MenuItem>().ToList();
         var toggle = items.Single(item => (string)item.Header == "重置卡到期前 24 小时提醒");
-        Check(toggle.IsChecked && items.Any(item => (string)item.Header == "核对会员到期日…"), "settings menu includes both features");
+        Check(toggle.IsChecked && items.Any(item => (string)item.Header == "手动填写会员到期日…"), "settings menu includes both features");
+        Check(items.Count(item => (string)item.Header == "从账单页更新会员日期…") == 1, "one on-demand billing entry in the menu");
         toggle.IsChecked = false;
         toggle.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
         Check(!settings.CardExpiryAlertsEnabled && settings.QuotaAlertsEnabled, "card menu switch leaves quota alerts alone");

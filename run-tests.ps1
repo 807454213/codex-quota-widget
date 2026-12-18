@@ -11,9 +11,10 @@ $references = @('System.dll', 'System.Core.dll', 'System.Management.dll', 'Syste
     'WPF\PresentationCore.dll', 'WPF\PresentationFramework.dll') |
     ForEach-Object { '/reference:' + (Join-Path $framework $_) }
 $references += '/reference:' + $product
+$references += @('Microsoft.Web.WebView2.Core.dll', 'Microsoft.Web.WebView2.Wpf.dll') | ForEach-Object { '/reference:' + (Join-Path $destination $_) }
 
 $suites = @('QuotaAlertsTests', 'ResetRadarTests', 'ChatGptLifecycleTests', 'MembershipInfoTests',
-    'WindowRowsUiCheck', 'QuotaAlertsUiCheck', 'ResetCardConsumeUiCheck', 'WidgetIntegrationTests', 'BackendTests')
+    'WindowRowsUiCheck', 'QuotaAlertsUiCheck', 'ResetCardConsumeUiCheck', 'WidgetIntegrationTests', 'BillingPageTests', 'BackendTests')
 foreach ($name in $Only) {
     if ($suites -notcontains $name) { throw "未知测试 $name" }
 }

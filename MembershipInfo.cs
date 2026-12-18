@@ -15,6 +15,7 @@ namespace CodexQuotaWidget
         public DateTimeOffset? ActiveUntil;
         public DateTimeOffset? LastCheckedAt;
         public bool IsVerified;
+        public bool FromBillingPage, IsRenewal;
         public DateTime? VerifiedEndDate;
         public DateTimeOffset? VerifiedAt;
         public string AccountKey;
@@ -97,6 +98,7 @@ namespace CodexQuotaWidget
         {
             if (info == null) info = new MembershipInfo();
             info.IsVerified = false; info.VerifiedEndDate = null; info.VerifiedAt = null;
+            info.FromBillingPage = info.IsRenewal = false;
             if (String.IsNullOrWhiteSpace(info.AccountKey) || String.IsNullOrWhiteSpace(expectedPlanType) || String.IsNullOrWhiteSpace(recordJson) || recordJson.Length > 8192) return info;
             try
             {
@@ -107,6 +109,10 @@ namespace CodexQuotaWidget
                     || Normalize(Text(record, "planType")) != Normalize(info.PlanType) || Normalize(expectedPlanType) != Normalize(info.PlanType)
                     || !DateTime.TryParseExact(Text(record, "verifiedDate"), "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out endDate)
                     || endDate.Year < 2000 || endDate.Year > 9998 || !checkedAt.HasValue || checkedAt.Value > now.AddMinutes(5)) return info;
+                string kind = Text(record, "kind");
+                if (kind != null && kind != "manual" && kind != "expiry" && kind != "renewal") return info;
+                info.FromBillingPage = kind == "expiry" || kind == "renewal";
+                info.IsRenewal = kind == "renewal";
                 info.VerifiedEndDate = endDate.Date; info.VerifiedAt = checkedAt;
                 info.IsVerified = endDate.Date >= now.ToOffset(TimeSpan.FromHours(8)).Date;
             }
@@ -127,7 +133,25 @@ namespace CodexQuotaWidget
         public static void SaveForAccount(string endDate, string expectedKey, string expectedPlan)
         {
             // Re-read the identity at save time, even if the dialog has stayed open across a refresh.
-            string record = CreateRecord(endDate, expectedKey, expectedPlan, Parse(ReadLogin()), DateTimeOffset.UtcNow);
+            WriteRecord(CreateRecord(endDate, expectedKey, expectedPlan, Parse(ReadLogin()), DateTimeOffset.UtcNow));
+        }
+
+        internal static bool MatchesLogin(string pageEmail, string key, string plan)
+        {
+            string email;
+            MembershipInfo login = Parse(ReadLogin(), out email);
+            return !String.IsNullOrWhiteSpace(key) && login.AccountKey == key && !String.IsNullOrWhiteSpace(plan)
+                && Normalize(plan) == login.PlanType && !String.IsNullOrWhiteSpace(email) && Normalize(pageEmail) == Normalize(email);
+        }
+
+        internal static void SaveFromPage(BillingDate result, string key, string plan)
+        {
+            WriteRecord(CreateRecord(result.DateText, key, plan, Parse(ReadLogin()), DateTimeOffset.UtcNow,
+                result.IsRenewal ? "renewal" : "expiry"));
+        }
+
+        private static void WriteRecord(string record)
+        {
             Directory.CreateDirectory(Path.GetDirectoryName(VerifiedPath));
             string temporary = VerifiedPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
             try
@@ -144,7 +168,7 @@ namespace CodexQuotaWidget
             }
         }
 
-        internal static string CreateRecord(string endDate, string expectedKey, string expectedPlan, MembershipInfo login, DateTimeOffset now)
+        internal static string CreateRecord(string endDate, string expectedKey, string expectedPlan, MembershipInfo login, DateTimeOffset now, string kind = "manual")
         {
             DateTime verified;
             if (!DateTime.TryParseExact((endDate ?? "").Trim(), "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out verified)
@@ -156,7 +180,7 @@ namespace CodexQuotaWidget
             return new JavaScriptSerializer().Serialize(new {
                 verifiedDate = verified.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
                 verifiedAt = now.ToString("o", CultureInfo.InvariantCulture),
-                accountKey = login.AccountKey, planType = login.PlanType, source = BillingSource
+                accountKey = login.AccountKey, planType = login.PlanType, source = BillingSource, kind
             });
         }
 

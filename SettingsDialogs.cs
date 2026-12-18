@@ -56,10 +56,10 @@ namespace CodexQuotaWidget
 
         internal Window CreateMembershipEditor(MembershipInfo info, Action<string> save)
         {
-            string initial = info.IsVerified && info.VerifiedEndDate.HasValue
+            string initial = info.IsVerified && !info.IsRenewal && info.VerifiedEndDate.HasValue
                 ? info.VerifiedEndDate.Value.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) : "";
-            return CreateEditor("核对会员到期日", "请按 ChatGPT 账单页填写可使用至哪一天。", "会员到期日",
-                initial, "格式为 YYYY-MM-DD。请核对当前账号。\n仅保存在本机，续费后需要手动更新。",
+            return CreateEditor("手动填写会员到期日", "请按 ChatGPT 账单页填写可使用至哪一天。", "会员到期日",
+                initial, "格式为 YYYY-MM-DD。请核对当前账号。\n仅保存在本机，续费后请重新核对。",
                 "打开账单页", delegate(TextBox input) {
                     if (offline || !OpenPublicUrl(MembershipReader.BillingSource))
                         throw new InvalidOperationException("无法打开浏览器，请在 ChatGPT 设置中查看订阅。");

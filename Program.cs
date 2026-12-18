@@ -15,8 +15,9 @@ using Microsoft.Win32;
 
 [assembly: AssemblyTitle("Codex Quota Widget")]
 [assembly: AssemblyProduct("Codex Quota Widget")]
-[assembly: AssemblyVersion("1.2.0.0")]
+[assembly: AssemblyVersion("1.3.0.0")]
 [assembly: System.Runtime.CompilerServices.InternalsVisibleTo("WidgetIntegrationTests")]
+[assembly: System.Runtime.CompilerServices.InternalsVisibleTo("BillingPageTests")]
 
 namespace CodexQuotaWidget
 {
