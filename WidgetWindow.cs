@@ -19,7 +19,11 @@ namespace CodexQuotaWidget
     {
         private const string RadarSourceNote = "来源：TiboSay 采集并转录 Tibo 的 X 帖子；采集可能延迟或漏报。";
         private static readonly Brush Ink = Color("#ECECEC");
-        private static readonly Brush Muted = Color("#898989");
+        private static readonly Brush Muted = Color("#A6ABB1");
+        private static readonly Brush Healthy = Color("#83DCC4");
+        private static readonly Brush Caution = Color("#FFC478");
+        private static readonly Brush Critical = Color("#FF938B");
+        private static readonly Brush Idle = Color("#787F85");
         private readonly WidgetSettings settings;
         private readonly bool offline;
         private readonly QuotaClient client = new QuotaClient();
@@ -61,6 +65,8 @@ namespace CodexQuotaWidget
             public Border ProgressTrack, ProgressFill;
             public StackPanel Row;
             public QuotaWindow Window;
+            public TextBlock RecordLabel;
+            public bool? Historical;
         }
 
         public bool IsRefreshing { get { return refreshing; } }
@@ -361,7 +367,7 @@ namespace CodexQuotaWidget
                 usingResetCard = false;
                 if (!exiting)
                 {
-                    refresh.IsEnabled = true; refresh.Opacity = 1; BuildResetCardRows(); UpdateClock(); UpdateTrayText();
+                    refresh.IsEnabled = true; refresh.Opacity = 1; BuildResetCardRows(); UpdateClock();
                     if (IsVisible) resetCardsPopup.IsOpen = true;
                 }
             }
@@ -397,9 +403,14 @@ namespace CodexQuotaWidget
             if (views.Count > 1) content.Visibility = Visibility.Collapsed;
             Grid line = new Grid();
             line.ColumnDefinitions.Add(new ColumnDefinition()); line.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            line.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             view.Label = Text(defaultLabel, 11, Color("#B3B3B3")); line.Children.Add(view.Label);
+            view.RecordLabel = Text("上次记录", 9, Muted);
+            view.RecordLabel.Visibility = Visibility.Collapsed;
+            view.RecordLabel.Margin = new Thickness(4, 0, 8, 0);
+            Grid.SetColumn(view.RecordLabel, 1); line.Children.Add(view.RecordLabel);
             view.Amount = Text("--", 22, Ink); view.Amount.FontWeight = FontWeights.Medium;
-            Grid.SetColumn(view.Amount, 1); line.Children.Add(view.Amount); content.Children.Add(line);
+            Grid.SetColumn(view.Amount, 2); line.Children.Add(view.Amount); content.Children.Add(line);
             view.ProgressFill = new Border { Background = Color("#D6D6D6"), CornerRadius = new CornerRadius(2),
                 HorizontalAlignment = HorizontalAlignment.Left, Width = 0 };
             view.ProgressTrack = new Border { Background = Color("#343434"), CornerRadius = new CornerRadius(2),
@@ -469,7 +480,6 @@ namespace CodexQuotaWidget
             quotaDivider.Visibility = hasPrimary && hasSecondary ? Visibility.Visible : Visibility.Collapsed;
             if (!offline) RefreshMembership();
             UpdateClock();
-            UpdateTrayText();
         }
 
         internal void RefreshMembership()
@@ -491,11 +501,11 @@ namespace CodexQuotaWidget
 
         private void SetWindow(WindowView view, QuotaWindow window, string fallback)
         {
-            view.Window = window; view.Label.Text = WindowLabel(window == null ? null : window.WindowDurationMins, fallback);
+            view.Window = window;
+            view.Label.Text = WindowLabel(window == null ? null : window.WindowDurationMins, fallback);
+            view.Historical = null;
             double? remaining = window == null ? null : window.RemainingPercent;
             view.Amount.Text = remaining.HasValue ? RemainingLabel(remaining.Value) : "--";
-            view.Amount.ToolTip = remaining.HasValue ? "当前额度窗口剩余 " + view.Amount.Text : "服务器暂未提供额度数据";
-            view.ProgressFill.Background = remaining.HasValue && remaining.Value <= 10 ? Color("#969696") : Color("#D6D6D6");
             SetProgress(view);
             DateTimeOffset? reset = window != null && window.ResetsAt.HasValue ? ResetTime(window.ResetsAt.Value) : null;
             view.Countdown.ToolTip = reset.HasValue ? "下次重置：" + reset.Value.ToOffset(TimeSpan.FromHours(8)).ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture) + "  UTC+8" : "服务器尚未提供重置时间";
@@ -523,15 +533,32 @@ namespace CodexQuotaWidget
             if (left.Days > 0) return left.Days.ToString(CultureInfo.InvariantCulture) + "天" + (left.Hours > 0 ? left.Hours.ToString(CultureInfo.InvariantCulture) + "小时" : "") + "后重置";
             if (left.Hours > 0) return left.Hours.ToString(CultureInfo.InvariantCulture) + "小时" + (left.Minutes > 0 ? left.Minutes.ToString(CultureInfo.InvariantCulture) + "分" : "") + "后重置";
             if (left.Minutes > 0) return left.Minutes.ToString(CultureInfo.InvariantCulture) + "分钟后重置";
-            return "不到1分钟后重置";
+            return Math.Max(1, (int)Math.Ceiling(left.TotalSeconds)).ToString(CultureInfo.InvariantCulture) + "秒后重置";
+        }
+
+        private static void StyleReading(WindowView view, bool historical)
+        {
+            if (view.Historical == historical) return;
+            view.Historical = historical;
+            double? remaining = view.Window == null ? null : view.Window.RemainingPercent;
+            bool old = historical && remaining.HasValue;
+            view.RecordLabel.Visibility = old ? Visibility.Visible : Visibility.Collapsed;
+            view.Amount.ToolTip = !remaining.HasValue ? "服务器暂未提供额度数据" :
+                (old ? "上次同步时剩余 " : "当前额度窗口剩余 ") + view.Amount.Text;
+            view.ProgressFill.Background = old || !remaining.HasValue ? Idle : remaining.Value <= 10 ? Critical
+                : remaining.Value <= 20 ? Caution : Healthy;
+            view.Amount.Foreground = old ? Muted : remaining.HasValue && remaining.Value <= 20 ? view.ProgressFill.Background : Ink;
+            System.Windows.Automation.AutomationProperties.SetName(view.Amount, view.Label.Text + "，" + view.Amount.ToolTip);
         }
 
         private void UpdateClock()
         {
             DateTimeOffset now = DateTimeOffset.UtcNow; bool expired = false;
+            bool stale = snapshot != null && (now - snapshot.FetchedAt).TotalMinutes >= 3;
             foreach (WindowView view in views)
             {
                 DateTimeOffset? reset = view.Window != null && view.Window.ResetsAt.HasValue ? ResetTime(view.Window.ResetsAt.Value) : null;
+                StyleReading(view, stale || lastError != null || (reset.HasValue && reset.Value <= now));
                 if (!reset.HasValue) { view.Countdown.Text = view.Window == null ? "正在读取额度…" : "官方未提供重置时间"; continue; }
                 TimeSpan left = reset.Value - now;
                 if (left.TotalSeconds <= 0) { view.Countdown.Text = "等待服务器更新"; expired = true; }
@@ -541,15 +568,16 @@ namespace CodexQuotaWidget
             bool restricted = (snapshot != null && snapshot.OrdinaryUsageAllowed == false)
                 || (bucket != null && (bucket.SpendControlReached == true || !String.IsNullOrWhiteSpace(bucket.RateLimitReachedType)));
             string notice = lastError != null ? (snapshot == null ? "连接失败，点击刷新重试" : "同步失败 · 显示上次数据")
-                : snapshot != null && (now - snapshot.FetchedAt).TotalMinutes >= 3 ? "数据已过期 · 等待同步"
+                : stale ? "数据已过期 · 上次同步 " + snapshot.FetchedAt.ToOffset(TimeSpan.FromHours(8)).ToString("HH:mm:ss",CultureInfo.InvariantCulture)
                 : restricted ? "服务器报告当前使用受限"
                 : snapshot != null && (bucket == null || (bucket.Primary == null && bucket.Secondary == null)) ? "服务器暂未提供额度数据" : "";
             status.Text = notice; status.Visibility = notice.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
             status.ToolTip = lastError != null ? lastError : restricted ? "可用状态以服务器为准；剩余比例不代表所有模型均可使用。" : null;
             health.ToolTip = refreshing ? "正在同步额度…" : snapshot == null ? "等待额度数据" : "更新于 " + snapshot.FetchedAt.ToOffset(TimeSpan.FromHours(8)).ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture) + " UTC+8\n每 60 秒自动同步";
-            health.Foreground = notice.Length == 0 ? Color("#686868") : Color("#D0D0D0");
+            health.Foreground = notice.Length > 0 || expired ? Caution : refreshing || snapshot == null ? Idle : Healthy;
             RenderResetCards();
             RenderRadar();
+            UpdateTrayText();
             if (expired && !offline && !refreshing && now >= nextExpiryRefresh)
             {
                 nextExpiryRefresh = now.AddSeconds(60); BeginRefresh();
@@ -681,7 +709,7 @@ namespace CodexQuotaWidget
             finally
             {
                 refreshing = false;
-                if (!exiting) { refresh.IsEnabled = true; refresh.Opacity = 1; UpdateClock(); UpdateTrayText(); }
+                if (!exiting) { refresh.IsEnabled = true; refresh.Opacity = 1; UpdateClock(); }
             }
         }
 
@@ -692,6 +720,13 @@ namespace CodexQuotaWidget
 
         internal static string TraySummary(QuotaBucket bucket)
         {
+            return TrayStatus(bucket, DateTimeOffset.UtcNow, false, false);
+        }
+
+        internal static string TrayStatus(QuotaBucket bucket, DateTimeOffset now, bool stale, bool failed)
+        {
+            if (failed) return "Codex · 同步失败，请刷新";
+            if (stale) return "Codex · 数据已过期，请刷新";
             string text = "Codex";
             if (bucket != null)
             {
@@ -700,8 +735,9 @@ namespace CodexQuotaWidget
                 {
                     QuotaWindow window = windows[i];
                     if (window == null || !window.RemainingPercent.HasValue) continue;
+                    DateTimeOffset? at = window.ResetsAt.HasValue ? ResetTime(window.ResetsAt.Value) : null;
                     text += " · " + WindowLabel(window.WindowDurationMins, i == 0 ? "主要额度" : "其他额度")
-                        + " 剩余 " + RemainingLabel(window.RemainingPercent.Value);
+                        + (at.HasValue && at.Value <= now ? " 等待更新" : " 剩余 " + RemainingLabel(window.RemainingPercent.Value));
                 }
             }
             return text == "Codex" ? "Codex 额度小组件" : text;
@@ -710,9 +746,10 @@ namespace CodexQuotaWidget
         private void UpdateTrayText()
         {
             if (tray == null) return;
-            string text = TraySummary(SelectedBucket());
-            if (lastError != null) text += " · 同步失败";
-            tray.Text = text.Length > 63 ? text.Substring(0, 63) : text;
+            DateTimeOffset now = DateTimeOffset.UtcNow;
+            string text = TrayStatus(SelectedBucket(), now, snapshot != null && (now - snapshot.FetchedAt).TotalMinutes >= 3, lastError != null);
+            if (text.Length > 63) text = text.Substring(0, 63);
+            if (tray.Text != text) tray.Text = text;
         }
 
         private void CheckQuotaAlerts(QuotaSnapshot value)

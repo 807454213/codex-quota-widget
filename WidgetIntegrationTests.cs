@@ -137,6 +137,36 @@ internal static class WidgetIntegrationTests
         window.ApplyMembershipInfo(Member);
         window.Show();
         Capture(window, "widget-demo.png");
+        snapshot.FetchedAt = now.AddMinutes(-4);
+        bucket.Primary.UsedPercent = 96; bucket.Secondary.UsedPercent = 83;
+        window.ApplySnapshot(snapshot);
+        var oldAmount = Controls<TextBlock>(window).Single(t => t.Text == "4%");
+        Check(oldAmount.Foreground.ToString() == "#FFA6ABB1" && ((string)oldAmount.ToolTip).Contains("上次"),
+            "expired samples are neutral and identified as historical");
+        Check(Controls<TextBlock>(window).Count(t => t.IsVisible && t.Text == "上次记录") == 2,
+            "each expired row is marked without relying on color alone");
+        snapshot.FetchedAt = now;
+        bucket.Primary.ResetsAt = now.AddSeconds(-1).ToUnixTimeSeconds();
+        window.ApplySnapshot(snapshot);
+        Check(Controls<TextBlock>(window).Any(t=>t.Text=="等待服务器更新") &&
+              Controls<TextBlock>(window).Single(t=>t.Text=="4%").Foreground.ToString()=="#FFA6ABB1" &&
+              Controls<TextBlock>(window).Single(t=>t.Text=="17%").Foreground.ToString()=="#FFFFC478",
+              "only the window past reset loses its live warning color");
+        Capture(window,"widget-waiting.png");
+        string mixed = WidgetWindow.TrayStatus(bucket, now, false, false);
+        Check(mixed.Contains("等待更新") && !mixed.Contains("4%") && mixed.Contains("17%"),"tray suppresses only the expired quota");
+        Check(WidgetWindow.TrayStatus(bucket, now, true, false).Contains("过期") &&
+              !WidgetWindow.TrayStatus(bucket, now, false, true).Contains("%"),"tray never presents unverified percentages as live");
+        bucket.Primary.ResetsAt = DateTimeOffset.UtcNow.AddSeconds(45).ToUnixTimeSeconds();
+        window.ApplySnapshot(snapshot);
+        Check(Controls<TextBlock>(window).Any(t=>t.Text.EndsWith("秒后重置",StringComparison.Ordinal)),
+            "the last minute counts down in seconds");
+        Check(Controls<TextBlock>(window).Single(t=>t.Text=="4%").Foreground.ToString()=="#FFFF938B",
+            "a refreshed window restores the critical color");
+        Capture(window,"widget-countdown.png");
+        bucket.Primary.ResetsAt = now.AddMinutes(145).ToUnixTimeSeconds();
+        snapshot.FetchedAt = now; bucket.Primary.UsedPercent = 34; bucket.Secondary.UsedPercent = 18;
+        window.ApplySnapshot(snapshot);
         var menu = window.CreateSettingsMenu();
         var items = menu.Items.OfType<MenuItem>().ToList();
         var toggle = items.Single(item => (string)item.Header == "重置卡到期前 24 小时提醒");
