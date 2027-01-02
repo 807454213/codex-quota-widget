@@ -65,6 +65,20 @@ internal static class ResetCardConsumeUiCheck
     private static async Task CheckUi()
     {
         ResetCase("success");
+        // The mock writes to this file from a separate process while the UI polls it.
+        using (var pending = new FileStream(logPath, FileMode.Append, FileAccess.Write, FileShare.Read))
+        {
+            byte[] partial = Encoding.UTF8.GetBytes("{\"method\":\"partial");
+            pending.Write(partial, 0, partial.Length); pending.Flush();
+            Check(Requests().Count == 0, "incomplete records are not counted or parsed while the writer holds the file");
+        }
+        ResetCase("success");
+        var mixed = QuotaClient.Parse(QuotaJson(false));
+        mixed.ResetCards.Insert(0, new ResetCard { Id = "expired", Status = "available", ResetType = "codexRateLimits", ExpiresAt = 1 });
+        mixed.ResetCards.Insert(1, mixed.ResetCards[1]);
+        widget.ApplySnapshot(mixed); Invoke("ShowResetCards");
+        Check(UseButtons().Select(x => ((ResetCard)x.Tag).Id).SequenceEqual(new[] { CardA, CardB }),
+            "expired and duplicate details cannot hide another usable card");
         widget.ApplySnapshot(QuotaClient.Parse(QuotaJson(false)));
         Invoke("ShowResetCards");
         await Task.Delay(150);
@@ -167,7 +181,17 @@ internal static class ResetCardConsumeUiCheck
     private static List<Dictionary<string, object>> Requests()
     {
         if (!File.Exists(logPath)) return new List<Dictionary<string, object>>();
-        return File.ReadAllLines(logPath).Where(x => !String.IsNullOrWhiteSpace(x)).Select(x => (Dictionary<string, object>)Json.DeserializeObject(x)).ToList();
+        // The mock app-server appends JSONL while this UI test polls it. A shared
+        // snapshot can end in a partial write. Parse only newline-terminated rows.
+        using (var stream = new FileStream(logPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+        using (var reader = new StreamReader(stream, Encoding.UTF8))
+        {
+            string text = reader.ReadToEnd();
+            int end = text.LastIndexOf('\n');
+            if (end < 0) return new List<Dictionary<string, object>>();
+            return text.Substring(0, end).Split('\n').Where(x => !String.IsNullOrWhiteSpace(x))
+                .Select(x => (Dictionary<string, object>)Json.DeserializeObject(x)).ToList();
+        }
     }
     private static int Count(string method) { return Requests().Count(x => (string)x["method"] == method); }
 
@@ -196,20 +220,21 @@ internal static class ResetCardConsumeUiCheck
             string method = (string)request["method"];
             if (method == "initialize") { Console.WriteLine("{\"id\":1,\"result\":{}}"); continue; }
             if (method == "initialized") continue;
+            int id = (int)request["id"];
             File.AppendAllText(fakeLog, Json.Serialize(request) + Environment.NewLine, Encoding.UTF8);
             var state = Json.Deserialize<FakeState>(File.ReadAllText(fakeState, Encoding.UTF8));
             if (method == "account/rateLimits/read")
             {
                 state.Reads++; File.WriteAllText(fakeState, Json.Serialize(state), Encoding.UTF8);
                 if (mode == "unknown-refresh-fails" && state.Consumes > 0)
-                    Console.WriteLine("{\"id\":2,\"error\":{\"code\":-32000,\"message\":\"mock verification unavailable\"}}");
-                else Console.WriteLine("{\"id\":2,\"result\":" + QuotaJson(state.Used) + "}");
+                    Console.WriteLine("{\"id\":" + id + ",\"error\":{\"code\":-32000,\"message\":\"mock verification unavailable\"}}");
+                else Console.WriteLine("{\"id\":" + id + ",\"result\":" + QuotaJson(state.Used) + "}");
             }
             else if (method == "account/rateLimitResetCredit/consume")
             {
                 state.Consumes++; state.Used = true; File.WriteAllText(fakeState, Json.Serialize(state), Encoding.UTF8);
                 if (mode == "unknown-refresh-fails") return 0;
-                Thread.Sleep(1200); Console.WriteLine("{\"id\":2,\"result\":{\"outcome\":\"reset\"}}");
+                Thread.Sleep(1200); Console.WriteLine("{\"id\":" + id + ",\"result\":{\"outcome\":\"reset\"}}");
             }
             else return 91;
             Console.Out.Flush();

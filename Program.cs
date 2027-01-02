@@ -15,7 +15,7 @@ using Microsoft.Win32;
 
 [assembly: AssemblyTitle("Codex Quota Widget")]
 [assembly: AssemblyProduct("Codex Quota Widget")]
-[assembly: AssemblyVersion("1.3.0.0")]
+[assembly: AssemblyVersion("1.3.1.0")]
 [assembly: System.Runtime.CompilerServices.InternalsVisibleTo("WidgetIntegrationTests")]
 [assembly: System.Runtime.CompilerServices.InternalsVisibleTo("BillingPageTests")]
 
@@ -148,17 +148,31 @@ namespace CodexQuotaWidget
         [STAThread]
         private static int Main(string[] args)
         {
+            // Keep WPF out of the background watcher's JIT and assembly load path.
+            if (args.Length == 1 && args[0] == "--watch-chatgpt")
+            {
+                try { return WidgetSettings.Load().FollowChatGpt ? ChatGptSupervisor.Run() : 0; }
+                catch (Exception) { return 1; }
+            }
+            return RunApplication(args);
+        }
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        private static int RunApplication(string[] args)
+        {
             try
             {
                 if (args.Length == 2 && args[0] == "--diagnose")
                 {
-                    var snapshot = new QuotaClient().ReadAsync(WidgetSettings.Load().CodexPath).GetAwaiter().GetResult();
+                    QuotaSnapshot snapshot;
+                    using (var client = new QuotaClient())
+                        snapshot = client.ReadAsync(WidgetSettings.Load().CodexPath).GetAwaiter().GetResult();
                     File.WriteAllText(Path.GetFullPath(args[1]), snapshot.ToDiagnosticJson(), new UTF8Encoding(false));
                     return 0;
                 }
+                // A small, mostly static window does not need a dedicated GPU context.
+                RenderOptions.ProcessRenderMode = System.Windows.Interop.RenderMode.SoftwareOnly;
                 if (args.Length == 2 && args[0] == "--capture") return Capture(Path.GetFullPath(args[1]));
-                if (args.Length == 1 && args[0] == "--watch-chatgpt")
-                    return WidgetSettings.Load().FollowChatGpt ? ChatGptSupervisor.Run() : 0;
                 if (args.Length == 1 && args[0] == "--enable-chatgpt-follow")
                 {
                     WidgetSettings.Load().SetFollowChatGpt(true);
@@ -173,7 +187,8 @@ namespace CodexQuotaWidget
                     settings.ApplyFollowStartup();
                     WidgetSettings.StartChatGptWatcher();
                 }
-                if (settings.FollowChatGpt && ChatGptHost.IsRunning() == false) return 0;
+                if (settings.FollowChatGpt && !(followedLaunch && ChatGptSupervisor.IsWatching())
+                    && ChatGptHost.IsRunning() == false) return 0;
 
                 bool created;
                 using (var mutex = new Mutex(true, @"Local\CodexQuotaWidget.Instance.v1", out created))
@@ -202,7 +217,8 @@ namespace CodexQuotaWidget
                     DateTimeOffset? missingSince = null;
                     hostTimer.Tick += async delegate
                     {
-                        if (!settings.FollowChatGpt) { missingSince = null; return; }
+                        // The watcher signals host exit. Only take over if it goes away.
+                        if (!settings.FollowChatGpt || ChatGptSupervisor.IsWatching()) { missingSince = null; return; }
                         if (hostCheckRunning) return;
                         hostCheckRunning = true;
                         try
@@ -228,7 +244,7 @@ namespace CodexQuotaWidget
             }
             catch (Exception ex)
             {
-                if (args.Length == 1 && (args[0] == "--watch-chatgpt" || args[0] == "--follow-chatgpt")) return 1;
+                if (args.Length == 1 && args[0] == "--follow-chatgpt") return 1;
                 if (args.Length == 2)
                     File.WriteAllText(Path.GetFullPath(args[1]) + ".error.txt", ex.Message, Encoding.UTF8);
                 else
@@ -240,7 +256,9 @@ namespace CodexQuotaWidget
         private static int Capture(string destination)
         {
             var settings = WidgetSettings.Load();
-            var snapshot = new QuotaClient().ReadAsync(settings.CodexPath).GetAwaiter().GetResult();
+            QuotaSnapshot snapshot;
+            using (var client = new QuotaClient())
+                snapshot = client.ReadAsync(settings.CodexPath).GetAwaiter().GetResult();
             ResetRadarSnapshot radar = null;
             if (settings.RadarEnabled)
             {

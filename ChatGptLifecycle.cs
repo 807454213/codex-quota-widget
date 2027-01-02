@@ -22,12 +22,22 @@ namespace CodexQuotaWidget
         private static readonly object Gate = new object();
         private static readonly Dictionary<int, Classification> Cache = new Dictionary<int, Classification>();
         private static readonly int SessionId = Process.GetCurrentProcess().SessionId;
+        private static Process verifiedHost;
 
         // Null means the process inventory could not be read. It must never count as an exit.
         public static bool? IsRunning()
         {
             lock (Gate)
             {
+                // Check a verified desktop process without enumerating all system processes.
+                if (verifiedHost != null)
+                {
+                    try { if (!verifiedHost.HasExited) return true; }
+                    catch (InvalidOperationException) { }
+                    catch (Win32Exception) { }
+                    verifiedHost.Dispose();
+                    verifiedHost = null;
+                }
                 var candidates = new Dictionary<int, long>();
                 bool uncertain = false;
                 foreach (string name in new[] { "ChatGPT", "Codex" })
@@ -84,10 +94,31 @@ namespace CodexQuotaWidget
                 {
                     Classification known;
                     if (!Cache.TryGetValue(candidate.Key, out known) || known.StartTicks != candidate.Value) uncertain = true;
-                    else if (known.IsMain) return true;
+                    else if (known.IsMain)
+                    {
+                        TryRememberHost(candidate.Key, candidate.Value);
+                        return true;
+                    }
                 }
                 return uncertain ? (bool?)null : false;
             }
+        }
+
+        private static void TryRememberHost(int id, long startTicks)
+        {
+            Process host = null;
+            try
+            {
+                host = Process.GetProcessById(id);
+                // Pin the handle before rechecking creation time to guard against PID reuse.
+                if (host.Handle == IntPtr.Zero || host.StartTime.ToUniversalTime().Ticks != startTicks) return;
+                verifiedHost = host;
+                host = null;
+            }
+            catch (ArgumentException) { }
+            catch (InvalidOperationException) { }
+            catch (Win32Exception) { }
+            finally { if (host != null) host.Dispose(); }
         }
 
         public static bool IsMainProcess(string executablePath, string commandLine)
@@ -183,6 +214,18 @@ namespace CodexQuotaWidget
                 }
             }
             return 0;
+        }
+
+        internal static bool IsWatching()
+        {
+            try
+            {
+                EventWaitHandle signal;
+                if (!EventWaitHandle.TryOpenExisting(StopWatcherEvent, out signal)) return false;
+                signal.Dispose();
+                return true;
+            }
+            catch (UnauthorizedAccessException) { return false; }
         }
 
         public static void RequestStop()

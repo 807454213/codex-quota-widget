@@ -137,9 +137,14 @@ internal static class WidgetIntegrationTests
         window.ApplyMembershipInfo(Member);
         window.Show();
         Capture(window, "widget-demo.png");
+        var cards = Controls<Button>(window).Single(b => ((string)b.Content ?? "").StartsWith("重置卡", StringComparison.Ordinal));
+        Check((string)cards.Content == "重置卡 1", "fresh count is visible without opening the card panel");
         snapshot.FetchedAt = now.AddMinutes(-4);
         bucket.Primary.UsedPercent = 96; bucket.Secondary.UsedPercent = 83;
         window.ApplySnapshot(snapshot);
+        Check((string)cards.Content == "重置卡" && Controls<TextBlock>(window).Any(b => b.Text.Contains("数据已过期")),
+            "stale status is explicit and does not advertise an old card count");
+        Capture(window, "widget-stale.png");
         var oldAmount = Controls<TextBlock>(window).Single(t => t.Text == "4%");
         Check(oldAmount.Foreground.ToString() == "#FFA6ABB1" && ((string)oldAmount.ToolTip).Contains("上次"),
             "expired samples are neutral and identified as historical");
@@ -192,6 +197,26 @@ internal static class WidgetIntegrationTests
         Check(dialog.ShowDialog() == false, "cancel closes the editor without saving");
         const BindingFlags flags = BindingFlags.NonPublic | BindingFlags.Instance;
         Action<string, object> set = (field, value) => typeof(WidgetWindow).GetField(field, flags).SetValue(window, value);
+        settings.RadarEnabled = true; settings.ShowForecast = true;
+        var feed = new ResetRadarSnapshot { FetchedAt = Now, GeneratedAt = Now,
+            Forecast = new ResetForecast { UpdatedAt = Now, WindowStart = Now.AddMinutes(10), WindowEnd = Now.AddMinutes(20) } };
+        feed.Signals.Add(new ResetSignal { Kind = "hint", Id = "274", PostedAt = Now.AddHours(-48),
+            SourceUrl = "https://x.com/thsottiaux/status/274", Text = "test message" });
+        window.ApplyRadarSnapshot(feed);
+        var radar = (TextBlock)typeof(WidgetWindow).GetField("radar", flags).GetValue(window);
+        Action<DateTimeOffset> tick = at => typeof(WidgetWindow).GetMethod("RenderRadarAt", flags)
+            .Invoke(window, new object[] { at, true });
+        Func<string> details = () => ((TextBlock)((ToolTip)radar.ToolTip).Content).Text;
+        tick(Now.AddMinutes(-1));
+        Check(details().Contains("明日00:10") && details().Contains("test message"), "forecast before Beijing midnight");
+        tick(Now);
+        Check(details().Contains("今日00:10") && details().Contains("test message"), "unchanged signal still rolls over forecast day");
+        tick(Now.AddSeconds(1));
+        Check(!details().Contains("test message") && radar.Text.Contains("暂无新消息"), "clock removes a post past 48 hours");
+        tick(Now.AddMinutes(20));
+        Check(details().Contains("暂无有效预测") && !details().Contains("今日00:10"), "ended forecast disappears on a clock tick");
+        tick(Now.AddMinutes(31));
+        Check(radar.Text.Contains("暂时不可用"), "clock invalidates a stale radar snapshot");
         var notifications = new List<string>();
         set("quotaAccountKey", "mock");
         set("quotaAlertNotifier", new Action<string, string>((title, message) => notifications.Add(title + message)));

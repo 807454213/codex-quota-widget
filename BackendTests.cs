@@ -57,6 +57,22 @@ internal static class BackendTests
         string operation = Console.ReadLine();
         if (mode.StartsWith("consume-", StringComparison.Ordinal)) return FakeConsume(mode, operation);
         if (Method(operation) != "account/rateLimits/read") return 12;
+        if (mode == "reuse" || mode == "slow-next" || mode == "exit-after-read")
+        {
+            for (int i = 2; operation != null; i++)
+            {
+                var json = new JavaScriptSerializer();
+                var request = (Dictionary<string, object>)json.DeserializeObject(operation);
+                if (Method(operation) != "account/rateLimits/read" || (int)request["id"] != i) return 14;
+                if (mode == "slow-next" && i == 3) System.Threading.Thread.Sleep(6000);
+                if (i > 2) Console.WriteLine("{\"id\":2,\"error\":{\"message\":\"stale\"}}");
+                Console.WriteLine(json.Serialize(new { id = i, result = new { rateLimits = new { limitId = "codex", primary = new { usedPercent = i } } } }));
+                Console.Out.Flush();
+                if (mode == "exit-after-read") return 0;
+                operation = Console.ReadLine();
+            }
+            return 0;
+        }
         if (mode == "auth-error")
             Console.WriteLine("{\"id\":2,\"error\":{\"code\":-32000,\"message\":\"authentication required: secret must never escape\"}}");
         else
@@ -177,6 +193,8 @@ internal static class BackendTests
             {
                 QuotaSnapshot s = QuotaClient.Parse(@"{""rateLimitsByLimitId"":{},""rateLimits"":{""limitId"":""codex"",""primary"":{""usedPercent"":9}}}");
                 Check(s.Buckets.Count == 1 && s.Buckets[0].Primary.RemainingPercent == 91, "Empty map must not hide legacy quota");
+                s = QuotaClient.Parse(@"{""rateLimitsByLimitId"":{""codex"":null,""old"":false},""rateLimits"":{""primary"":{""usedPercent"":9}}}");
+                Check(s.Buckets.Count == 1 && s.Buckets[0].Primary.RemainingPercent == 91, "Unusable map entries must not hide a valid legacy quota");
             });
             Test("RPC response envelopes are accepted", delegate
             {
@@ -300,11 +318,73 @@ internal static class BackendTests
                 Console.WriteLine("All " + passed + " parser tests passed.");
                 return 0;
             }
+            Test("three fresh reads share one initialized child and ignore stale IDs", delegate
+            {
+                WithFakeCodex("reuse", delegate(string executable)
+                {
+                    string path = Environment.GetEnvironmentVariable("CODEX_QUOTA_TEST_PID");
+                    using (var client = new QuotaClient())
+                    {
+                        string pid = null;
+                        for (int i = 2; i <= 4; i++)
+                        {
+                            var snapshot = client.ReadAsync(executable).GetAwaiter().GetResult();
+                            if (pid == null) pid = File.ReadAllText(path);
+                            Check(pid == File.ReadAllText(path), "A refresh must reuse the same process");
+                            Check(snapshot.Buckets[0].Primary.UsedPercent == i, "Expected a fresh matching response");
+                        }
+                    }
+                });
+            });
+            Test("idle reads release the server and the next poll reconnects", delegate
+            {
+                WithFakeCodex("reuse", delegate(string executable)
+                {
+                    string path = Environment.GetEnvironmentVariable("CODEX_QUOTA_TEST_PID");
+                    using (var client = new QuotaClient())
+                    {
+                        client.ReadAsync(executable).GetAwaiter().GetResult();
+                        using (var child = Process.GetProcessById(Int32.Parse(File.ReadAllText(path))))
+                            Check(child.WaitForExit(8500), "An idle quota process must exit well before the next poll");
+                        var next = client.ReadAsync(executable).GetAwaiter().GetResult();
+                        Check(next.Buckets[0].Primary.UsedPercent == 2, "A new session must start with a fresh handshake");
+                    }
+                });
+            });
+            Test("idle cleanup never interrupts an active refresh", delegate
+            {
+                WithFakeCodex("slow-next", delegate(string executable)
+                {
+                    using (var client = new QuotaClient())
+                    {
+                        client.ReadAsync(executable).GetAwaiter().GetResult();
+                        var next = client.ReadAsync(executable).GetAwaiter().GetResult();
+                        Check(next.Buckets[0].Primary.UsedPercent == 3, "Slow refresh must finish on the same live server");
+                    }
+                });
+            });
+            Test("an exited idle server is replaced on the next read", delegate
+            {
+                WithFakeCodex("exit-after-read", delegate(string executable)
+                {
+                    string path = Environment.GetEnvironmentVariable("CODEX_QUOTA_TEST_PID");
+                    using (var client = new QuotaClient())
+                    {
+                        client.ReadAsync(executable).GetAwaiter().GetResult();
+                        int pid = Int32.Parse(File.ReadAllText(path));
+                        try { using (var child = Process.GetProcessById(pid)) Check(child.WaitForExit(3000), "Fake server should exit"); }
+                        catch (ArgumentException) { }
+                        var next = client.ReadAsync(executable).GetAwaiter().GetResult();
+                        Check(Int32.Parse(File.ReadAllText(path)) != pid && next.Buckets.Count == 1, "Must reconnect after exit");
+                    }
+                });
+            });
             Test("stdio handshake, notification filtering and child cleanup", delegate
             {
                 WithFakeCodex("success", delegate(string executable)
                 {
-                    QuotaSnapshot s = new QuotaClient().ReadAsync(executable).GetAwaiter().GetResult();
+                    QuotaSnapshot s;
+                    using (var client = new QuotaClient()) s = client.ReadAsync(executable).GetAwaiter().GetResult();
                     Check(s.Buckets.Count == 1 && s.Buckets[0].Primary.RemainingPercent == 66, "Must read the matching RPC result after the handshake");
                     Check(s.AvailableResetCards == 4 && !s.ResetCardDetailsAvailable, "The live read path must preserve the authoritative reset-card summary");
                 });

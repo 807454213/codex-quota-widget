@@ -65,15 +65,20 @@ namespace CodexQuotaWidget
     public sealed class QuotaClient : IDisposable
     {
         private const int TimeoutMilliseconds = 25000;
+        private const int IdleMilliseconds = 5000;
+        private System.Threading.Timer idleTimer;
         private readonly object processLock = new object();
         private readonly Dictionary<string, string> unconfirmedResetKeys = new Dictionary<string, string>(StringComparer.Ordinal);
         private Process activeProcess;
+        private bool busy;
+        private int requestId;
+        private Responses responses;
         private bool disposed;
 
         public async Task<QuotaSnapshot> ReadAsync(string codexPath)
         {
             var response = await CallAsync(codexPath, "account/rateLimits/read", null).ConfigureAwait(false);
-            return Parse(CreateSerializer().Serialize(response));
+            return ParseResponse(response);
         }
 
         public async Task<string> ConsumeResetCardAsync(string codexPath, string creditId)
@@ -97,51 +102,40 @@ namespace CodexQuotaWidget
             if (!String.Equals(Path.GetExtension(executable), ".exe", StringComparison.OrdinalIgnoreCase))
                 throw new InvalidOperationException("请选择 Codex 的原生 codex.exe 文件。");
 
-            var process = new Process();
-            process.StartInfo = new ProcessStartInfo
+            Process process;
+            bool initialize;
+            lock (processLock)
             {
-                FileName = executable,
-                Arguments = "app-server --listen stdio://",
-                WorkingDirectory = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardInput = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                StandardOutputEncoding = Encoding.UTF8,
-                StandardErrorEncoding = Encoding.UTF8
-            };
-            // Drain diagnostic output to prevent pipe deadlocks; it may contain private metadata.
-            process.ErrorDataReceived += delegate { };
-            bool started = false;
+                if (disposed) throw new ObjectDisposedException("QuotaClient");
+                if (busy) throw new InvalidOperationException("Codex 操作正在进行，请稍候。");
+                CancelIdleClose();
+                // Keep explicit mutations isolated. Only quota reads share a connection.
+                if (activeProcess != null && (consumesCard || activeProcess.HasExited || responses.Closed ||
+                    !String.Equals(activeProcess.StartInfo.FileName, executable, StringComparison.OrdinalIgnoreCase)))
+                    CloseSession();
+                initialize = activeProcess == null;
+                if (initialize) StartSession(executable);
+                process = activeProcess;
+                busy = true;
+            }
             bool requestMayHaveBeenSent = false;
+            bool keepSession = false;
             var clock = Stopwatch.StartNew();
             try
             {
-                lock (processLock)
-                {
-                    if (disposed) throw new ObjectDisposedException("QuotaClient");
-                    if (activeProcess != null) throw new InvalidOperationException("Codex 操作正在进行，请稍候。");
-                    try { started = process.Start(); }
-                    catch (Exception ex)
-                    {
-                        if (ex is System.ComponentModel.Win32Exception || ex is InvalidOperationException)
-                            throw new InvalidOperationException("无法启动 Codex。请在菜单中重新选择 codex.exe。");
-                        throw;
-                    }
-                    if (!started) throw new InvalidOperationException("Codex 进程未能启动。");
-                    activeProcess = process;
-                }
-                process.BeginErrorReadLine();
                 var serializer = CreateSerializer();
-                Write(process, serializer, new
+                if (initialize)
                 {
-                    id = 1,
-                    method = "initialize",
-                    @params = new { clientInfo = new { name = "codex_quota_widget", title = "Codex Quota Widget", version = typeof(QuotaClient).Assembly.GetName().Version.ToString(3) } }
-                });
-                await ReadResponseAsync(process, 1, clock).ConfigureAwait(false);
-                Write(process, serializer, new { method = "initialized" });
+                    var hello = responses.Expect(1);
+                    Write(process, serializer, new
+                    {
+                        id = 1,
+                        method = "initialize",
+                        @params = new { clientInfo = new { name = "codex_quota_widget", title = "Codex Quota Widget", version = typeof(QuotaClient).Assembly.GetName().Version.ToString(3) } }
+                    });
+                    await ReadResponseAsync(hello, clock).ConfigureAwait(false);
+                    Write(process, serializer, new { method = "initialized" });
+                }
                 object requestParams = null;
                 if (consumesCard)
                 {
@@ -155,10 +149,12 @@ namespace CodexQuotaWidget
                 }
                 // Set this before writing: a broken pipe may occur after partial delivery.
                 // Send once. A later user-confirmed retry reuses the key if the result was uncertain.
+                int id = ++requestId;
+                var pending = responses.Expect(id);
                 requestMayHaveBeenSent = consumesCard;
-                if (requestParams == null) Write(process, serializer, new { id = 2, method = method });
-                else Write(process, serializer, new { id = 2, method = method, @params = requestParams });
-                var response = await ReadResponseAsync(process, 2, clock).ConfigureAwait(false);
+                if (requestParams == null) Write(process, serializer, new { id, method });
+                else Write(process, serializer, new { id, method, @params = requestParams });
+                var response = await ReadResponseAsync(pending, clock).ConfigureAwait(false);
                 if (consumesCard)
                 {
                     string outcome = AsString(AsObject(response, "result"), "outcome");
@@ -166,6 +162,7 @@ namespace CodexQuotaWidget
                         throw UnconfirmedResetError();
                     lock (processLock) { unconfirmedResetKeys.Remove(creditId); }
                 }
+                keepSession = !consumesCard;
                 return response;
             }
             catch (Exception ex)
@@ -180,11 +177,85 @@ namespace CodexQuotaWidget
             {
                 lock (processLock)
                 {
-                    if (Object.ReferenceEquals(activeProcess, process)) activeProcess = null;
-                    if (started) StopOwnedProcess(process);
-                    process.Dispose();
+                    busy = false;
+                    if (disposed || !keepSession) CloseSession();
+                    else ScheduleIdleClose();
                 }
             }
+        }
+
+        private void StartSession(string executable)
+        {
+            var process = new Process();
+            process.StartInfo = new ProcessStartInfo
+            {
+                FileName = executable,
+                // Quota RPCs need no plugin marketplace sync. Scope overrides to this child.
+                Arguments = "app-server --listen stdio:// -c features.plugins=false -c features.apps=false",
+                WorkingDirectory = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardInput = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                StandardOutputEncoding = Encoding.UTF8,
+                StandardErrorEncoding = Encoding.UTF8
+            };
+            // Drain diagnostic output to prevent pipe deadlocks; it may contain private metadata.
+            process.ErrorDataReceived += delegate { };
+            var inbox = new Responses();
+            process.OutputDataReceived += inbox.Receive;
+            bool started = false;
+            try
+            {
+                started = process.Start();
+                if (!started) throw new InvalidOperationException();
+                process.BeginErrorReadLine();
+                process.BeginOutputReadLine();
+                responses = inbox;
+                requestId = 1;
+                activeProcess = process;
+            }
+            catch (Exception ex)
+            {
+                if (started) StopOwnedProcess(process);
+                process.Dispose();
+                if (ex is System.ComponentModel.Win32Exception || ex is InvalidOperationException)
+                    throw new InvalidOperationException("无法启动 Codex。请在菜单中重新选择 codex.exe。");
+                throw;
+            }
+        }
+
+        // Called under processLock. Keep bursts of refreshes cheap, but release the
+        // server between polls. A cancelled timer may already be queued on another thread.
+        private void ScheduleIdleClose()
+        {
+            System.Threading.Timer timer = null;
+            timer = new System.Threading.Timer(delegate
+            {
+                lock (processLock)
+                {
+                    if (!busy && Object.ReferenceEquals(idleTimer, timer)) CloseSession();
+                }
+            }, null, IdleMilliseconds, System.Threading.Timeout.Infinite);
+            idleTimer = timer;
+        }
+
+        private void CancelIdleClose()
+        {
+            if (idleTimer == null) return;
+            idleTimer.Dispose();
+            idleTimer = null;
+        }
+
+        private void CloseSession()
+        {
+            CancelIdleClose();
+            if (activeProcess == null) return;
+            StopOwnedProcess(activeProcess);
+            activeProcess.Dispose();
+            activeProcess = null;
+            responses = null;
         }
 
         private static InvalidOperationException UnconfirmedResetError()
@@ -200,7 +271,8 @@ namespace CodexQuotaWidget
                 disposed = true;
                 // Keep the Process object alive until ReadAsync's finally disposes it.
                 // This tracks only this client's child and never targets Codex by name.
-                if (activeProcess != null) StopOwnedProcess(activeProcess);
+                if (busy) StopOwnedProcess(activeProcess);
+                else CloseSession();
             }
         }
 
@@ -225,28 +297,59 @@ namespace CodexQuotaWidget
             process.StandardInput.Flush();
         }
 
-        private static async Task<Dictionary<string, object>> ReadResponseAsync(Process process, int id, Stopwatch clock)
+        // Drain notifications even between polls. Each process gets its own inbox so
+        // delayed EOF or replies from an old server cannot affect its replacement.
+        private sealed class Responses
         {
-            var serializer = CreateSerializer();
-            while (true)
+            private readonly object gate = new object();
+            private int expectedId;
+            private TaskCompletionSource<Dictionary<string, object>> pending;
+            public volatile bool Closed;
+
+            public Task<Dictionary<string, object>> Expect(int id)
             {
-                int remaining = TimeoutMilliseconds - (int)clock.ElapsedMilliseconds;
-                if (remaining <= 0) throw TimeoutError();
-                Task<string> read = process.StandardOutput.ReadLineAsync();
-                if (await Task.WhenAny(read, Task.Delay(remaining)).ConfigureAwait(false) != read)
-                    throw TimeoutError();
-                string line = await read.ConfigureAwait(false);
-                if (line == null) throw new InvalidOperationException("Codex 连接已关闭。请确认已登录并更新 Codex，然后重试。");
-                Dictionary<string, object> message;
-                try { message = serializer.DeserializeObject(line) as Dictionary<string, object>; }
-                catch (ArgumentException) { continue; }
-                if (message == null) continue;
-                object value;
-                if (!message.TryGetValue("id", out value) || ToNumber(value) != id) continue;
-                if (message.ContainsKey("error")) throw RpcError(AsObject(message, "error"));
-                if (!message.ContainsKey("result")) throw new InvalidOperationException("Codex 返回的额度数据不完整，请更新 Codex 后重试。");
-                return message;
+                lock (gate)
+                {
+                    if (Closed) throw new IOException();
+                    expectedId = id;
+                    pending = new TaskCompletionSource<Dictionary<string, object>>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    return pending.Task;
+                }
             }
+
+            public void Receive(object sender, DataReceivedEventArgs e)
+            {
+                lock (gate)
+                {
+                    if (e.Data == null) Closed = true;
+                    if (pending == null) return;
+                    Dictionary<string, object> message = null;
+                    if (!Closed)
+                    {
+                        try { message = CreateSerializer().DeserializeObject(e.Data) as Dictionary<string, object>; }
+                        catch (ArgumentException) { return; }
+                        catch (InvalidOperationException) { return; }
+                        object id;
+                        if (message == null || message.ContainsKey("method") ||
+                            !message.TryGetValue("id", out id) || ToNumber(id) != expectedId) return;
+                    }
+                    pending.TrySetResult(message);
+                    pending = null;
+                }
+            }
+        }
+
+        private static async Task<Dictionary<string, object>> ReadResponseAsync(
+            Task<Dictionary<string, object>> response, Stopwatch clock)
+        {
+            int remaining = TimeoutMilliseconds - (int)clock.ElapsedMilliseconds;
+            if (remaining <= 0 || await Task.WhenAny(response, Task.Delay(remaining)).ConfigureAwait(false) != response)
+                throw TimeoutError();
+            var message = await response.ConfigureAwait(false);
+            if (message == null) throw new InvalidOperationException("Codex 连接已关闭。请确认已登录并更新 Codex，然后重试。");
+            if (message.ContainsKey("error")) throw RpcError(AsObject(message, "error"));
+            if (!message.ContainsKey("result")) throw new InvalidOperationException("Codex 返回的额度数据不完整，请更新 Codex 后重试。");
+            return message;
         }
 
         private static Exception TimeoutError()
@@ -322,7 +425,11 @@ namespace CodexQuotaWidget
 
         public static QuotaSnapshot Parse(string json)
         {
-            var root = CreateSerializer().DeserializeObject(json) as Dictionary<string, object>;
+            return ParseResponse(CreateSerializer().DeserializeObject(json) as Dictionary<string, object>);
+        }
+
+        private static QuotaSnapshot ParseResponse(Dictionary<string, object> root)
+        {
             if (root == null) throw new ArgumentException("额度响应必须是 JSON 对象。", "json");
             if (root.ContainsKey("error")) throw RpcError(AsObject(root, "error"));
             var envelope = AsObject(root, "result");
@@ -342,7 +449,7 @@ namespace CodexQuotaWidget
                     if (data != null) snapshot.Buckets.Add(ParseBucket(data, item.Key));
                 }
             }
-            else
+            if (snapshot.Buckets.Count == 0)
             {
                 var legacy = AsObject(root, "rateLimits");
                 if (legacy != null) snapshot.Buckets.Add(ParseBucket(legacy, "codex"));

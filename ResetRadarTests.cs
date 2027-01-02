@@ -100,6 +100,18 @@ internal static class ResetRadarTests
                 snapshot.Signals.Add(Signal("4", "hint", Now.AddMinutes(-2)));
                 Check(ResetRadarRules.GetActiveSignal(snapshot, Now).Id == "4", "A fresh uncertain lead can be displayed as uncertain");
             });
+            Test("active post selection preserves ties and ignores ineligible newer entries", delegate
+            {
+                var news = Fresh();
+                var chosen = Signal("22", "hint", Now.AddMinutes(-1));
+                news.Signals.Add(Signal("21", "banked", Now.AddHours(-1)));
+                news.Signals.Add(chosen);
+                news.Signals.Add(Signal("23", "planned", chosen.PostedAt));
+                var untrusted = Signal("24", "reported", Now); untrusted.SourceUrl = "https://example.org/post";
+                news.Signals.Add(untrusted);
+                news.Signals.Add(null);
+                Check(ResetRadarRules.GetActiveSignal(news, Now) == chosen, "preserve the first valid newest post");
+            });
             Test("forecast windows and probability remain bounded third-party data", delegate
             {
                 var snapshot = ResetRadarClient.Parse(Feed("\"oracle\":{\"chance24h\":188,\"windowStartUtc\":\"2026-10-31T03:00:00Z\",\"windowEndUtc\":\"2026-10-31T09:00:00Z\",\"updatedAt\":\"2026-10-31T02:59:00Z\"}"));

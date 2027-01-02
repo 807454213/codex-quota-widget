@@ -209,12 +209,18 @@ namespace CodexQuotaWidget
         public static ResetSignal GetActiveSignal(ResetRadarSnapshot snapshot, DateTimeOffset now)
         {
             if (!IsFresh(snapshot, now) || snapshot.Signals == null) return null;
-            return snapshot.Signals.Where(x => x != null && SafeSourceUrl(x.SourceUrl) != null
-                    && (x.Kind == "planned" || x.Kind == "reported" || x.Kind == "banked" || x.Kind == "hint")
-                    && x.PostedAt >= now.AddHours(-48) && x.PostedAt <= now.AddMinutes(5)
-                    && (!x.ScheduledFor.HasValue || x.ScheduledFor.Value >= now.AddHours(-2))
-                    && (!x.ScheduledFor.HasValue || x.ScheduledFor.Value <= now.AddHours(48)))
-                .OrderByDescending(x => x.PostedAt).FirstOrDefault();
+            // Only the latest eligible post is displayed. Preserve feed order on ties.
+            ResetSignal latest = null;
+            foreach (ResetSignal x in snapshot.Signals)
+            {
+                if (x == null || (latest != null && x.PostedAt <= latest.PostedAt)) continue;
+                if (x.Kind != "planned" && x.Kind != "reported" && x.Kind != "banked" && x.Kind != "hint") continue;
+                if (x.PostedAt < now.AddHours(-48) || x.PostedAt > now.AddMinutes(5)) continue;
+                if (x.ScheduledFor.HasValue && (x.ScheduledFor.Value < now.AddHours(-2) ||
+                    x.ScheduledFor.Value > now.AddHours(48))) continue;
+                if (SafeSourceUrl(x.SourceUrl) != null) latest = x;
+            }
+            return latest;
         }
     }
 

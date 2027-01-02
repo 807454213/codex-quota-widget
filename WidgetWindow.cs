@@ -56,6 +56,10 @@ namespace CodexQuotaWidget
         private bool refreshing, exiting;
         private string lastError;
         private bool radarRefreshing;
+        private ResetSignal displayedSignal;
+        private DateTime displayedForecastDay;
+        private DateTimeOffset? lastSyncTime;
+        private string lastSyncTip;
         private string radarError;
         private DateTimeOffset nextExpiryRefresh = DateTimeOffset.MinValue;
 
@@ -144,7 +148,12 @@ namespace CodexQuotaWidget
             Trigger hover = new Trigger { Property = Button.IsMouseOverProperty, Value = true };
             hover.Setters.Add(new Setter(Button.BackgroundProperty, Color("#2A2A2A")));
             hover.Setters.Add(new Setter(Button.ForegroundProperty, Ink));
-            template.Triggers.Add(hover); button.Template = template;
+            template.Triggers.Add(hover);
+            Trigger focus = new Trigger { Property = Button.IsKeyboardFocusedProperty, Value = true };
+            focus.Setters.Add(new Setter(Button.BackgroundProperty, Color("#304943")));
+            focus.Setters.Add(new Setter(Button.ForegroundProperty, Ink));
+            template.Triggers.Add(focus); button.Template = template;
+            System.Windows.Automation.AutomationProperties.SetName(button, tooltip);
             return button;
         }
 
@@ -168,11 +177,13 @@ namespace CodexQuotaWidget
             };
             TextBlock name = Text("Codex", 13, Ink); name.FontWeight = FontWeights.SemiBold;
             brand.Children.Add(name);
-            TextBlock caption = Text("额度", 10, Muted); caption.Margin = new Thickness(7, 1, 0, 0); brand.Children.Add(caption);
-            health = Text("•", 11, Color("#686868")); health.Margin = new Thickness(6, 0, 0, 0);
+            TextBlock caption = Text("剩余额度", 10, Muted); caption.Margin = new Thickness(7, 1, 0, 0); brand.Children.Add(caption);
+            health = Text("●", 8, Idle); health.Margin = new Thickness(6, 0, 0, 0);
             health.ToolTip = "正在连接 Codex"; brand.Children.Add(health); header.Children.Add(brand);
             StackPanel actions = new StackPanel { Orientation = Orientation.Horizontal };
-            resetCardsButton = SmallButton("卡", "查看可用重置卡"); resetCardsButton.FontSize = 11;
+            resetCardsButton = SmallButton("重置卡", "查看可用重置卡"); resetCardsButton.FontSize = 10;
+            resetCardsButton.Width = 60; resetCardsButton.Margin = new Thickness(0, 0, 4, 0);
+            resetCardsButton.Background = Color("#292C2E");
             System.Windows.Automation.AutomationProperties.SetName(resetCardsButton, "查看可用重置卡");
             resetCardsButton.Click += delegate { ShowResetCards(); }; actions.Children.Add(resetCardsButton);
             refresh = SmallButton("↻", "刷新（F5）"); refresh.FontSize = 19;
@@ -199,7 +210,7 @@ namespace CodexQuotaWidget
             radarLine.Children.Add(radarUnreadDot);
             radarLine.MouseLeftButtonUp += delegate { OpenRadarSource(); };
             body.Children.Add(radarLine); RenderRadar();
-            membership = Text("会员到期 · 待核对", 9, Color("#6F6F6F"));
+            membership = Text("会员到期 · 待核对", 9, Muted);
             membership.Margin = new Thickness(0, 5, 0, 0); body.Children.Add(membership);
             ApplyMembershipInfo(offline ? null : MembershipReader.Read());
             return outer;
@@ -242,7 +253,19 @@ namespace CodexQuotaWidget
         private void RenderResetCards()
         {
             int? count = snapshot == null ? null : snapshot.AvailableResetCards;
-            resetCardsButton.ToolTip = count.HasValue ? "查看可用重置卡（" + count.Value.ToString(CultureInfo.InvariantCulture) + " 张）" : "查看可用重置卡";
+            bool fresh = snapshot != null && lastError == null && (DateTimeOffset.UtcNow - snapshot.FetchedAt).TotalMinutes < 3;
+            string cardLabel = !fresh || !count.HasValue ? "重置卡" : "重置卡 " + (count.Value > 99 ? "99+" : count.Value.ToString(CultureInfo.InvariantCulture));
+            if (!Object.Equals(resetCardsButton.Content, cardLabel))
+            {
+                resetCardsButton.Content = cardLabel;
+                resetCardsButton.Foreground = fresh && count > 0 ? Healthy : Muted;
+            }
+            string cardTip = fresh && count.HasValue ? "查看可用重置卡（" + count.Value.ToString(CultureInfo.InvariantCulture) + " 张）" : "查看重置卡 · 数量待同步";
+            if (!Object.Equals(resetCardsButton.ToolTip, cardTip))
+            {
+                resetCardsButton.ToolTip = cardTip;
+                System.Windows.Automation.AutomationProperties.SetName(resetCardsButton, cardTip);
+            }
             if (resetCardsAmount == null) return;
             resetCardsAmount.Text = count.HasValue ? count.Value.ToString(CultureInfo.InvariantCulture) + " 张" : snapshot == null ? "暂未获取" : "暂未提供";
             foreach (Button button in resetCardUseButtons)
@@ -266,14 +289,19 @@ namespace CodexQuotaWidget
             return card.DoesNotExpire ? "无到期限制" : "官方未提供到期时间";
         }
 
+        private static bool CurrentCard(ResetCard card, DateTimeOffset now)
+        {
+            return card != null && String.Equals(card.Status, "available", StringComparison.OrdinalIgnoreCase)
+                && !String.IsNullOrWhiteSpace(card.Id) && card.ResetType == "codexRateLimits"
+                && (!card.ExpiresAt.HasValue || ResetTime(card.ExpiresAt.Value) > now);
+        }
+
         private bool CanUseResetCard(ResetCard card)
         {
             return card != null && !usingResetCard && !refreshing && !exiting && lastError == null
                 && snapshot != null && snapshot.AvailableResetCards > 0
                 && (DateTimeOffset.UtcNow - snapshot.FetchedAt).TotalMinutes < 3
-                && String.Equals(card.Status, "available", StringComparison.OrdinalIgnoreCase)
-                && card.ResetType == "codexRateLimits" && !String.IsNullOrWhiteSpace(card.Id)
-                && (!card.ExpiresAt.HasValue || ResetTime(card.ExpiresAt.Value) > DateTimeOffset.UtcNow);
+                && CurrentCard(card, DateTimeOffset.UtcNow);
         }
 
         private void BuildResetCardRows()
@@ -282,9 +310,14 @@ namespace CodexQuotaWidget
             resetCardRows.Children.Clear(); resetCardUseButtons.Clear();
             int? count = snapshot == null ? null : snapshot.AvailableResetCards;
             List<ResetCard> cards = new List<ResetCard>();
+            var seenIds = new HashSet<string>(StringComparer.Ordinal);
+            DateTimeOffset now = DateTimeOffset.UtcNow;
             if (snapshot != null && snapshot.ResetCards != null)
                 foreach (ResetCard card in snapshot.ResetCards)
-                    if (card != null && String.Equals(card.Status, "available", StringComparison.OrdinalIgnoreCase)) cards.Add(card);
+                {
+                    if (!CurrentCard(card, now) || !seenIds.Add(card.Id)) continue;
+                    cards.Add(card);
+                }
             cards.Sort(delegate(ResetCard a, ResetCard b) { return (a.ExpiresAt ?? Int64.MaxValue).CompareTo(b.ExpiresAt ?? Int64.MaxValue); });
             int shown = count.HasValue ? Math.Min(count.Value, cards.Count) : cards.Count;
             for (int i = 0; i < shown; i++)
@@ -339,9 +372,8 @@ namespace CodexQuotaWidget
             {
                 ApplySnapshot(await client.ReadAsync(codexPath));
                 if (exiting) return;
-                ResetCard selected = snapshot.ResetCards.Find(delegate(ResetCard card) { return card.Id == creditId && String.Equals(card.Status, "available", StringComparison.OrdinalIgnoreCase); });
-                if (selected == null || selected.ResetType != "codexRateLimits" || snapshot.AvailableResetCards.GetValueOrDefault() <= 0
-                    || (selected.ExpiresAt.HasValue && !(ResetTime(selected.ExpiresAt.Value) > DateTimeOffset.UtcNow)))
+                ResetCard selected = snapshot.ResetCards.Find(delegate(ResetCard card) { return CurrentCard(card, DateTimeOffset.UtcNow) && card.Id == creditId; });
+                if (selected == null || snapshot.AvailableResetCards.GetValueOrDefault() <= 0)
                 { resetCardNotice = "这张卡已不可用，列表已更新。"; return; }
                 resetCardsPopup.IsOpen = false;
                 if (CreateResetCardConfirmation(selected).ShowDialog() != true || exiting) return;
@@ -414,7 +446,7 @@ namespace CodexQuotaWidget
             view.ProgressFill = new Border { Background = Color("#D6D6D6"), CornerRadius = new CornerRadius(2),
                 HorizontalAlignment = HorizontalAlignment.Left, Width = 0 };
             view.ProgressTrack = new Border { Background = Color("#343434"), CornerRadius = new CornerRadius(2),
-                Height = 3, Margin = new Thickness(0, 4, 0, 7), Child = view.ProgressFill };
+                Height = 4, Margin = new Thickness(0, 4, 0, 7), Child = view.ProgressFill };
             view.ProgressTrack.SizeChanged += delegate { SetProgress(view); }; content.Children.Add(view.ProgressTrack);
             Grid timing = new Grid();
             timing.ColumnDefinitions.Add(new ColumnDefinition()); timing.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -452,7 +484,7 @@ namespace CodexQuotaWidget
             }
             buckets.Visibility = buckets.Items.Count > 1 ? Visibility.Visible : Visibility.Collapsed;
             if (buckets.Items.Count > 0) buckets.SelectedIndex = preferred >= 0 ? preferred : 0;
-            buckets.SelectionChanged += BucketChanged; BuildResetCardRows(); RenderBucket(); UpdateClock();
+            buckets.SelectionChanged += BucketChanged; BuildResetCardRows(); RenderBucket();
         }
 
         private void BucketChanged(object sender, SelectionChangedEventArgs e) { RenderBucket(); }
@@ -573,10 +605,16 @@ namespace CodexQuotaWidget
                 : snapshot != null && (bucket == null || (bucket.Primary == null && bucket.Secondary == null)) ? "服务器暂未提供额度数据" : "";
             status.Text = notice; status.Visibility = notice.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
             status.ToolTip = lastError != null ? lastError : restricted ? "可用状态以服务器为准；剩余比例不代表所有模型均可使用。" : null;
-            health.ToolTip = refreshing ? "正在同步额度…" : snapshot == null ? "等待额度数据" : "更新于 " + snapshot.FetchedAt.ToOffset(TimeSpan.FromHours(8)).ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture) + " UTC+8\n每 60 秒自动同步";
+            if (snapshot != null && lastSyncTime != snapshot.FetchedAt)
+            {
+                lastSyncTime = snapshot.FetchedAt;
+                lastSyncTip = "更新于 " + snapshot.FetchedAt.ToOffset(TimeSpan.FromHours(8)).ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture) + " UTC+8\n每 60 秒自动同步";
+            }
+            health.ToolTip = refreshing ? "正在同步额度…" : snapshot == null ? "等待额度数据" : lastSyncTip;
             health.Foreground = notice.Length > 0 || expired ? Caution : refreshing || snapshot == null ? Idle : Healthy;
+            System.Windows.Automation.AutomationProperties.SetName(health, notice.Length == 0 ? (string)health.ToolTip : notice);
             RenderResetCards();
-            RenderRadar();
+            RenderRadarAt(now, true);
             UpdateTrayText();
             if (expired && !offline && !refreshing && now >= nextExpiryRefresh)
             {
@@ -623,17 +661,35 @@ namespace CodexQuotaWidget
 
         private void RenderRadar()
         {
+            RenderRadarAt(DateTimeOffset.UtcNow, false);
+        }
+
+        private void RenderRadarAt(DateTimeOffset now, bool clockTick)
+        {
             if (radar == null) return;
             radarLine.Visibility = settings.RadarEnabled ? Visibility.Visible : Visibility.Collapsed;
-            radarUnreadDot.Visibility = Visibility.Collapsed;
-            if (!settings.RadarEnabled) return;
-            DateTimeOffset now = DateTimeOffset.UtcNow;
+            if (!settings.RadarEnabled)
+            {
+                radarUnreadDot.Visibility = Visibility.Collapsed;
+                displayedSignal = null;
+                return;
+            }
             bool fresh = radarSnapshot != null && radarError == null && ResetRadarRules.IsFresh(radarSnapshot, now);
             ResetSignal signal = fresh ? ResetRadarRules.GetActiveSignal(radarSnapshot, now) : null;
             bool unread = signal != null && radarState.IsUnread(signal);
-            radarUnreadDot.Visibility = unread ? Visibility.Visible : Visibility.Collapsed;
-            radar.Text = fresh ? (signal != null ? (unread ? "Tibo · 有新消息" : "Tibo · 已读") : "Tibo · 暂无新消息")
+            string label = fresh ? (signal != null ? (unread ? "Tibo · 有新消息" : "Tibo · 已读") : "Tibo · 暂无新消息")
                 : radarRefreshing ? "Tibo · 正在检查" : "Tibo · 暂时不可用";
+            ResetForecast forecast = fresh ? radarSnapshot.Forecast : null;
+            bool validForecast = settings.ShowForecast && forecast != null && forecast.WindowStart.HasValue && forecast.WindowEnd.HasValue
+                && forecast.UpdatedAt.HasValue && forecast.UpdatedAt.Value >= now.AddMinutes(-30) && forecast.UpdatedAt.Value <= now.AddMinutes(5)
+                && forecast.WindowStart.Value < forecast.WindowEnd.Value && forecast.WindowEnd.Value > now && forecast.WindowEnd.Value <= now.AddHours(48);
+            DateTime forecastDay = validForecast ? now.ToOffset(TimeSpan.FromHours(8)).Date : DateTime.MinValue;
+            // Snapshot, settings and read-state events always render. Ticks only need time-dependent transitions.
+            if (clockTick && radar.Text == label && displayedSignal == signal && displayedForecastDay == forecastDay) return;
+            displayedSignal = signal;
+            displayedForecastDay = forecastDay;
+            radarUnreadDot.Visibility = unread ? Visibility.Visible : Visibility.Collapsed;
+            radar.Text = label;
             string details;
             if (signal != null)
             {
@@ -644,10 +700,7 @@ namespace CodexQuotaWidget
             }
             else details = fresh ? "近 48 小时暂未收录新的重置相关消息。"
                 : (radarError != null ? "消息查询失败。\n" : "") + "没有足够新鲜的消息数据，暂时无法判断。";
-            ResetForecast forecast = fresh ? radarSnapshot.Forecast : null;
-            if (settings.ShowForecast && forecast != null && forecast.WindowStart.HasValue && forecast.WindowEnd.HasValue
-                && forecast.UpdatedAt.HasValue && forecast.UpdatedAt.Value >= now.AddMinutes(-30) && forecast.UpdatedAt.Value <= now.AddMinutes(5)
-                && forecast.WindowStart.Value < forecast.WindowEnd.Value && forecast.WindowEnd.Value > now && forecast.WindowEnd.Value <= now.AddHours(48))
+            if (validForecast)
             {
                 DateTimeOffset start = forecast.WindowStart.Value.ToOffset(TimeSpan.FromHours(8)), end = forecast.WindowEnd.Value.ToOffset(TimeSpan.FromHours(8));
                 details += "\n\nTiboSay 预测重置：" + RadarDate(start, now) + start.ToString("HH:mm", CultureInfo.InvariantCulture) + "–"
